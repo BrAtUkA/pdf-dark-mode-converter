@@ -367,14 +367,21 @@
     }
 
     // --- Image detection for smart image preservation ---
+    // The page areas where photos are drawn, in canvas pixels, so they can be kept out of the dark-mode filter.
+    // Two details matter, or a strip of white page is "preserved" around a photo and shows as a white band:
+    // - the clip path: exported PDFs often draw a photo larger than its visible area and crop it with a clip, so
+    //   the box is the photo's box intersected with the current clip (kept per graphics state, like the CTM);
+    // - rounding: the box is rounded inward, so its edge rows never take in the page around the photo.
     function getImageRects(page, viewport) {
         return page.getOperatorList().then(opList => {
             const OPS = pdfjsLib.OPS;
             const rects = [];
-            const ctmStack = [];
+            const stack = [];
             let ctm = [1, 0, 0, 1, 0, 0];
+            let clip = null;           // device-space box [x0, y0, x1, y1] of the current clip, null = whole page
+            let pathBox = null;        // device-space box of the path being built
+            let pendingClip = false;
             const vt = viewport.transform;
-            const pageArea = viewport.width * viewport.height;
 
             function mul(a, b) {
                 return [
@@ -383,28 +390,65 @@
                     a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5]
                 ];
             }
+            function boxOf(m, pts) {   // device box of user-space points under matrix m
+                let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+                for (const [px, py] of pts) {
+                    const x = m[0]*px + m[2]*py + m[4], y = m[1]*px + m[3]*py + m[5];
+                    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                }
+                return [x0, y0, x1, y1];
+            }
+            function meet(a, b) {
+                if (!a) return b; if (!b) return a;
+                return [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+            }
+            // the points of a constructPath: [ops, coords], each op taking its share of the coords
+            function pathPoints(ops, coords) {
+                const pts = [];
+                let k = 0;
+                for (const op of ops) {
+                    if (op === OPS.rectangle) {
+                        const [x, y, w, h] = coords.slice(k, k + 4); k += 4;
+                        pts.push([x, y], [x + w, y], [x, y + h], [x + w, y + h]);
+                    } else if (op === OPS.moveTo || op === OPS.lineTo) {
+                        pts.push([coords[k], coords[k + 1]]); k += 2;
+                    } else if (op === OPS.curveTo) {
+                        for (let q = 0; q < 6; q += 2) pts.push([coords[k + q], coords[k + q + 1]]); k += 6;
+                    } else if (op === OPS.curveTo2 || op === OPS.curveTo3) {
+                        for (let q = 0; q < 4; q += 2) pts.push([coords[k + q], coords[k + q + 1]]); k += 4;
+                    }
+                }
+                return pts;
+            }
 
             for (let i = 0; i < opList.fnArray.length; i++) {
                 const fn = opList.fnArray[i];
                 const args = opList.argsArray[i];
                 if (fn === OPS.save) {
-                    ctmStack.push(ctm.slice());
+                    stack.push({ ctm: ctm.slice(), clip });
                 } else if (fn === OPS.restore) {
-                    ctm = ctmStack.pop() || [1, 0, 0, 1, 0, 0];
+                    const s = stack.pop();
+                    ctm = s ? s.ctm : [1, 0, 0, 1, 0, 0];
+                    clip = s ? s.clip : null;
                 } else if (fn === OPS.transform) {
                     ctm = mul(ctm, args);
+                } else if (fn === OPS.constructPath) {
+                    const pts = pathPoints(args[0], args[1]);
+                    if (pts.length) {
+                        const b = boxOf(mul(vt, ctm), pts);
+                        pathBox = pathBox ? [Math.min(pathBox[0], b[0]), Math.min(pathBox[1], b[1]), Math.max(pathBox[2], b[2]), Math.max(pathBox[3], b[3])] : b;
+                    }
+                } else if (fn === OPS.clip || fn === OPS.eoClip) {
+                    pendingClip = true;
+                } else if (fn === OPS.endPath || fn === OPS.fill || fn === OPS.eoFill || fn === OPS.stroke || fn === OPS.fillStroke ||
+                           fn === OPS.eoFillStroke || fn === OPS.closeStroke || fn === OPS.closeFillStroke || fn === OPS.closeEOFillStroke) {
+                    if (pendingClip && pathBox) clip = meet(clip, pathBox);
+                    pendingClip = false; pathBox = null;
                 } else if (fn === OPS.paintImageXObject || fn === OPS.paintJpegXObject || fn === OPS.paintInlineImageXObject) {
-                    const ft = mul(vt, ctm);
-                    const corners = [[0,0],[1,0],[0,1],[1,1]].map(c => [
-                        ft[0]*c[0]+ft[2]*c[1]+ft[4], ft[1]*c[0]+ft[3]*c[1]+ft[5]
-                    ]);
-                    const xs = corners.map(c => c[0]), ys = corners.map(c => c[1]);
-                    const x = Math.floor(Math.min(...xs));
-                    const y = Math.floor(Math.min(...ys));
-                    const w = Math.ceil(Math.max(...xs)) - x;
-                    const h = Math.ceil(Math.max(...ys)) - y;
-                    const area = w * h;
-                    if (area > 10000) {
+                    const b = meet(clip, boxOf(mul(vt, ctm), [[0, 0], [1, 0], [0, 1], [1, 1]]));
+                    const x = Math.ceil(b[0]), y = Math.ceil(b[1]);
+                    const w = Math.floor(b[2]) - x, h = Math.floor(b[3]) - y;
+                    if (w > 0 && h > 0 && w * h > 10000) {
                         rects.push({ x, y, w, h });
                     }
                 }
